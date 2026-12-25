@@ -1,0 +1,131 @@
+openapi: 3.1.0
+info:
+  title: NotifyHub API
+  version: 1.0.0
+  description: |
+    Queue webhook / email / SMS notifications with retries, templates,
+    idempotency, and delivery tracking. Authenticate with an `X-API-Key`
+    header or a Bearer JWT from `POST /api/v1/auth/token`.
+servers:
+  - url: http://localhost:8080
+security:
+  - ApiKey: []
+  - Bearer: []
+paths:
+  /healthz:
+    get:
+      summary: Liveness probe
+      security: []
+      responses: { '200': { description: OK } }
+  /readyz:
+    get:
+      summary: Readiness probe (checks the store)
+      security: []
+      responses: { '200': { description: Ready }, '503': { description: Not ready } }
+  /metrics:
+    get:
+      summary: Prometheus metrics
+      security: []
+      responses: { '200': { description: Metrics in Prometheus text format } }
+  /api/v1/auth/token:
+    post:
+      summary: Exchange an API key for a short-lived JWT
+      responses:
+        '200': { description: Token issued }
+        '401': { description: Invalid API key }
+        '503': { description: JWT_SECRET not configured }
+  /api/v1/notifications:
+    post:
+      summary: Queue a notification
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Re-sending with the same key returns the original notification instead of sending twice.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateNotification' }
+            example:
+              channel: webhook
+              recipient: https://example.com/hooks/order-paid
+              subject: Order paid
+              body: 'Order {{order_id}} was paid.'
+              variables: { order_id: 'A-1001' }
+      responses:
+        '202': { description: Queued }
+        '200': { description: Duplicate idempotency key — original returned }
+        '401': { description: Unauthorized }
+        '422': { description: Validation error }
+        '429': { description: Rate limit exceeded }
+    get:
+      summary: List notifications
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [pending, processing, delivered, failed, cancelled] } }
+        - { name: channel, in: query, schema: { type: string, enum: [webhook, email, sms] } }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses: { '200': { description: Page of notifications } }
+  /api/v1/notifications/{id}:
+    get:
+      summary: Get one notification with its delivery attempts
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: Notification }, '404': { description: Not found } }
+    delete:
+      summary: Cancel a pending notification
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: Cancelled }, '409': { description: Not pending } }
+  /api/v1/notifications/{id}/retry:
+    post:
+      summary: Re-queue a failed or cancelled notification
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '202': { description: Re-queued }, '409': { description: Not retryable } }
+  /api/v1/templates:
+    post:
+      summary: Create a template with {{variable}} placeholders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, body]
+              properties:
+                name: { type: string }
+                subject: { type: string }
+                body: { type: string }
+      responses: { '201': { description: Created } }
+    get:
+      summary: List templates
+      responses: { '200': { description: Templates } }
+  /api/v1/templates/{id}:
+    delete:
+      summary: Delete a template
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '204': { description: Deleted }, '404': { description: Not found } }
+  /api/v1/stats:
+    get:
+      summary: Counts by status and channel
+      responses: { '200': { description: Stats } }
+components:
+  securitySchemes:
+    ApiKey: { type: apiKey, in: header, name: X-API-Key }
+    Bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  schemas:
+    CreateNotification:
+      type: object
+      required: [channel, recipient]
+      properties:
+        channel: { type: string, enum: [webhook, email, sms] }
+        recipient: { type: string, description: 'URL (webhook), email address, or phone number' }
+        subject: { type: string }
+        body: { type: string, description: Required unless template_id supplies it }
+        template_id: { type: string }
+        variables: { type: object, additionalProperties: { type: string } }
+        priority: { type: integer, default: 0 }
+        max_attempts: { type: integer, default: 5, minimum: 1, maximum: 10 }
+        scheduled_at: { type: string, format: date-time }
+        webhook_secret: { type: string, description: Signs webhook payloads (X-NotifyHub-Signature) }
+        metadata: { type: object, additionalProperties: { type: string } }
