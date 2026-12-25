@@ -270,19 +270,28 @@ func (m *Memory) DuePending(_ context.Context, now time.Time, limit int) ([]*mod
 func (m *Memory) RecoverStale(_ context.Context, cutoff time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	changed := false
+	// Snapshot first: like every other mutation here, a failed persist
+	// rolls back instead of leaving memory ahead of the file.
+	previous := map[string]*model.Notification{}
+	now := time.Now()
 	for _, n := range m.notifications {
 		if n.Status == model.StatusProcessing && n.UpdatedAt.Before(cutoff) {
+			previous[n.ID] = clone(n)
 			n.Status = model.StatusPending
-			n.NextAttemptAt = time.Now()
-			n.UpdatedAt = time.Now()
-			changed = true
+			n.NextAttemptAt = now
+			n.UpdatedAt = now
 		}
 	}
-	if !changed {
+	if len(previous) == 0 {
 		return nil
 	}
-	return m.persistLocked()
+	if err := m.persistLocked(); err != nil {
+		for id, n := range previous {
+			m.notifications[id] = n
+		}
+		return err
+	}
+	return nil
 }
 
 func (m *Memory) CreateTemplate(_ context.Context, t *model.Template) error {

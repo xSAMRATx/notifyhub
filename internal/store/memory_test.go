@@ -159,3 +159,34 @@ func TestPersistFailureRollsBack(t *testing.T) {
 		t.Fatalf("failed create must roll back, got %v", err)
 	}
 }
+
+// Workflow: RecoverStale with an unwritable snapshot must roll back, like
+// every other mutation — memory must not run ahead of the file.
+func TestRecoverStalePersistFailureRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "data.json")
+	m, err := NewMemory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	_, _ = m.CreateNotification(ctx, sample("ntf_1", ""))
+	_, _ = m.Claim(ctx, "ntf_1")
+	m.mu.Lock()
+	m.notifications["ntf_1"].UpdatedAt = time.Now().Add(-10 * time.Minute)
+	m.mu.Unlock()
+	// Make the snapshot unwritable: replace the directory with a file.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RecoverStale(ctx, time.Now().Add(-2*time.Minute)); err == nil {
+		t.Fatal("want persist error")
+	}
+	got, _ := m.GetNotification(ctx, "ntf_1", "")
+	if got.Status != model.StatusProcessing {
+		t.Fatalf("failed recover must roll back, got %s", got.Status)
+	}
+}

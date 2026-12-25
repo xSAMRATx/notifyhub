@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,5 +103,25 @@ func TestWebhookRedirectNotFollowed(t *testing.T) {
 	}
 	if targetCalled {
 		t.Fatal("redirect target must not be called")
+	}
+}
+
+// Workflow: a non-ASCII subject is MIME encoded-word encoded, never raw
+// UTF-8 header bytes; ASCII subjects pass through readable.
+func TestBuildEmailMessageEncodesSubject(t *testing.T) {
+	msg := string(buildEmailMessage("from@example.com", &model.Notification{
+		Recipient: "a@example.com", Subject: "আপনার অর্ডার", Body: "hello",
+	}))
+	if !strings.Contains(msg, "Subject: =?utf-8?q?") {
+		t.Fatalf("subject not MIME encoded:\n%s", msg)
+	}
+	if strings.Contains(msg, "Subject: আপনার") {
+		t.Fatalf("raw UTF-8 subject leaked:\n%s", msg)
+	}
+	plain := string(buildEmailMessage("from@example.com", &model.Notification{
+		Recipient: "a@example.com", Subject: "Order paid", Body: "hello",
+	}))
+	if !strings.Contains(plain, "Subject: Order paid\r\n") {
+		t.Fatalf("ascii subject changed:\n%s", plain)
 	}
 }

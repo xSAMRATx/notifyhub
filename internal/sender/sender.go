@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/smtp"
@@ -177,15 +178,23 @@ func (s *Multi) email(n *model.Notification) error {
 		return errors.New("email header contains line breaks")
 	}
 	addr := net.JoinHostPort(s.cfg.SMTPHost, strconv.Itoa(s.cfg.SMTPPort))
-	msg := []byte("From: " + s.cfg.SMTPFrom + "\r\nTo: " + n.Recipient +
-		"\r\nSubject: " + n.Subject + "\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + n.Body)
+	msg := buildEmailMessage(s.cfg.SMTPFrom, n)
 	var auth smtp.Auth
 	if s.cfg.SMTPUsername != "" {
 		auth = smtp.PlainAuth("", s.cfg.SMTPUsername, s.cfg.SMTPPassword, s.cfg.SMTPHost)
 	}
 	// net/smtp has no context support; the dial timeout bounds the call.
 	d := net.Dialer{Timeout: 10 * time.Second}
-	conn, err := d.Dial("tcp", addr)
+	// Port 465 is implicit TLS (TLS from the first byte); other ports start
+	// plain and upgrade via STARTTLS below when the server offers it.
+	var conn net.Conn
+	var err error
+	if s.cfg.SMTPPort == 465 {
+		conn, err = tls.DialWithDialer(&d, "tcp", addr,
+			&tls.Config{ServerName: s.cfg.SMTPHost, MinVersion: tls.VersionTLS12})
+	} else {
+		conn, err = d.Dial("tcp", addr)
+	}
 	if err != nil {
 		return err
 	}
@@ -197,7 +206,7 @@ func (s *Multi) email(n *model.Notification) error {
 		return err
 	}
 	defer c.Close()
-	if ok, _ := c.Extension("STARTTLS"); ok {
+	if ok, _ := c.Extension("STARTTLS"); ok && s.cfg.SMTPPort != 465 {
 		tlsConfig := &tls.Config{ServerName: s.cfg.SMTPHost, MinVersion: tls.VersionTLS12}
 		if err := c.StartTLS(tlsConfig); err != nil {
 			return err
@@ -222,4 +231,13 @@ func (s *Multi) email(n *model.Notification) error {
 		return err
 	}
 	return w.Close()
+}
+
+// buildEmailMessage renders the RFC 5322 message. The subject is MIME
+// encoded-word encoded so non-ASCII (e.g. Bengali) subjects survive
+// instead of travelling as raw UTF-8 header bytes.
+func buildEmailMessage(from string, n *model.Notification) []byte {
+	subject := mime.QEncoding.Encode("utf-8", n.Subject)
+	return []byte("From: " + from + "\r\nTo: " + n.Recipient +
+		"\r\nSubject: " + subject + "\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + n.Body)
 }

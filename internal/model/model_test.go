@@ -68,3 +68,24 @@ func TestValidateSecurityCases(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateBounds(t *testing.T) {
+	base := Notification{Channel: ChannelWebhook, Recipient: "https://example.com/hook", Body: "hi"}
+	cases := []Notification{
+		{Channel: base.Channel, Recipient: base.Recipient, Body: "hi", Priority: 101},
+		{Channel: base.Channel, Recipient: base.Recipient, Body: "hi", WebhookSecret: string(make([]byte, 513))},
+		{Channel: base.Channel, Recipient: base.Recipient, Body: "hi",
+			Metadata: map[string]string{"k": string(make([]byte, 1001))}},
+	}
+	for i, n := range cases {
+		if err := n.Validate(); err == nil {
+			t.Fatalf("case %d: want validation error", i)
+		}
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("base must stay valid: %v", err)
+	}
+	if Status("bogus").Valid() || !StatusPending.Valid() {
+		t.Fatal("Status.Valid mismatch")
+	}
+}

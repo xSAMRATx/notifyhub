@@ -200,7 +200,7 @@ type createNotificationRequest struct {
 
 func (s *Server) createNotification(w http.ResponseWriter, r *http.Request) {
 	var req createNotificationRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
@@ -269,6 +269,16 @@ func (s *Server) createNotification(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listNotifications(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	// Unknown filter values are a client error, not an empty page that
+	// looks like "no notifications" (OpenAPI already promises the enums).
+	if status := model.Status(q.Get("status")); status != "" && !status.Valid() {
+		writeError(w, http.StatusUnprocessableEntity, "status must be pending, processing, delivered, failed or cancelled")
+		return
+	}
+	if channel := model.Channel(q.Get("channel")); channel != "" && !channel.Valid() {
+		writeError(w, http.StatusUnprocessableEntity, "channel must be webhook, email or sms")
+		return
+	}
 	limit := clamp(atoi(q.Get("limit"), 20), 1, 100)
 	offset := clamp(atoi(q.Get("offset"), 0), 0, 1_000_000)
 	items, total, err := s.store.ListNotifications(r.Context(), store.Filter{
@@ -365,7 +375,7 @@ func (s *Server) createTemplate(w http.ResponseWriter, r *http.Request) {
 		Subject string `json:"subject"`
 		Body    string `json:"body"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
@@ -419,8 +429,10 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 
 // --- small helpers ---
 
-func decodeJSON(r *http.Request, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	// Real ResponseWriter: MaxBytesReader can then close the connection
+	// on an oversized body instead of silently truncating it.
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return err

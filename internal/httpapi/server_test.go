@@ -197,3 +197,17 @@ func TestTokenNeedsAPIKeyAndStrictJSON(t *testing.T) {
 		t.Fatalf("trailing JSON garbage want 400, got %d", rec.Code)
 	}
 }
+
+// Workflow: an unknown status/channel filter is a 422, not an empty page.
+func TestListFilterValidation(t *testing.T) {
+	h := testServer(t, 600)
+	if rec := request(h, "GET", "/api/v1/notifications?status=bogus", "", apiKey); rec.Code != 422 {
+		t.Fatalf("bogus status: want 422, got %d", rec.Code)
+	}
+	if rec := request(h, "GET", "/api/v1/notifications?channel=push", "", apiKey); rec.Code != 422 {
+		t.Fatalf("bogus channel: want 422, got %d", rec.Code)
+	}
+	if rec := request(h, "GET", "/api/v1/notifications?status=pending&channel=email", "", apiKey); rec.Code != 200 {
+		t.Fatalf("valid filters: want 200, got %d", rec.Code)
+	}
+}

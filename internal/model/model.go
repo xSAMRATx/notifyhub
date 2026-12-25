@@ -21,6 +21,14 @@ const (
 	ChannelSMS     Channel = "sms"
 )
 
+func (s Status) Valid() bool {
+	switch s {
+	case StatusPending, StatusProcessing, StatusDelivered, StatusFailed, StatusCancelled:
+		return true
+	}
+	return false
+}
+
 func (c Channel) Valid() bool {
 	return c == ChannelWebhook || c == ChannelEmail || c == ChannelSMS
 }
@@ -119,6 +127,17 @@ func (n *Notification) Validate() error {
 	}
 	if len(n.Metadata) > 50 {
 		return validationf("metadata is limited to 50 entries")
+	}
+	for key, value := range n.Metadata {
+		if len(key) > 100 || len(value) > 1000 {
+			return validationf("metadata keys are limited to 100 chars and values to 1000 chars")
+		}
+	}
+	if len(n.WebhookSecret) > 512 {
+		return validationf("webhook_secret is too long (max 512 chars)")
+	}
+	if n.Priority < -100 || n.Priority > 100 {
+		return validationf("priority must be between -100 and 100")
 	}
 	switch n.Channel {
 	case ChannelWebhook:
