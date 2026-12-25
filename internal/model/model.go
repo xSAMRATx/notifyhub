@@ -1,0 +1,149 @@
+// Package model holds the domain types and their validation rules.
+// It has no dependencies on storage or HTTP, so every layer can share it.
+package model
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/mail"
+	"net/url"
+	"strings"
+	"time"
+)
+
+type Channel string
+
+const (
+	ChannelWebhook Channel = "webhook"
+	ChannelEmail   Channel = "email"
+	ChannelSMS     Channel = "sms"
+)
+
+func (c Channel) Valid() bool {
+	return c == ChannelWebhook || c == ChannelEmail || c == ChannelSMS
+}
+
+type Status string
+
+const (
+	StatusPending    Status = "pending"
+	StatusProcessing Status = "processing"
+	StatusDelivered  Status = "delivered"
+	StatusFailed     Status = "failed" // dead-letter: retries exhausted
+	StatusCancelled  Status = "cancelled"
+)
+
+// Attempt is one delivery try, kept on the notification for audit/debug.
+type Attempt struct {
+	Number    int       `json:"number"`
+	At        time.Time `json:"at"`
+	Success   bool      `json:"success"`
+	Error     string    `json:"error,omitempty"`
+	LatencyMS int64     `json:"latency_ms"`
+}
+
+type Notification struct {
+	ID             string            `json:"id"`
+	Channel        Channel           `json:"channel"`
+	Recipient      string            `json:"recipient"`
+	Subject        string            `json:"subject,omitempty"`
+	Body           string            `json:"body"`
+	Status         Status            `json:"status"`
+	Priority       int               `json:"priority"` // higher = sooner (informational ordering)
+	Attempts       []Attempt         `json:"attempts"`
+	MaxAttempts    int               `json:"max_attempts"`
+	NextAttemptAt  time.Time         `json:"next_attempt_at"`
+	IdempotencyKey string            `json:"idempotency_key,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	WebhookSecret  string            `json:"-"` // never returned by the API
+	CreatedAt      time.Time         `json:"created_at"`
+	UpdatedAt      time.Time         `json:"updated_at"`
+	DeliveredAt    *time.Time        `json:"delivered_at,omitempty"`
+}
+
+type Template struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Subject   string    `json:"subject,omitempty"`
+	Body      string    `json:"body"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// NewID returns a random 128-bit hex id with a readable prefix, e.g. ntf_ab12...
+func NewID(prefix string) string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err) // crypto/rand failing means the platform is broken
+	}
+	return prefix + "_" + hex.EncodeToString(b)
+}
+
+var ErrValidation = errors.New("validation error")
+
+func validationf(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrValidation, fmt.Sprintf(format, args...))
+}
+
+// Validate checks a notification before it is accepted into the queue.
+func (n *Notification) Validate() error {
+	if !n.Channel.Valid() {
+		return validationf("channel must be webhook, email or sms")
+	}
+	n.Recipient = strings.TrimSpace(n.Recipient)
+	if n.Recipient == "" {
+		return validationf("recipient is required")
+	}
+	if strings.TrimSpace(n.Body) == "" {
+		return validationf("body is required")
+	}
+	if len(n.Body) > 100_000 {
+		return validationf("body is too large (max 100000 chars)")
+	}
+	switch n.Channel {
+	case ChannelWebhook:
+		u, err := url.Parse(n.Recipient)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return validationf("recipient must be an http(s) URL for webhook channel")
+		}
+	case ChannelEmail:
+		if _, err := mail.ParseAddress(n.Recipient); err != nil {
+			return validationf("recipient must be a valid email address")
+		}
+	case ChannelSMS:
+		digits := strings.TrimPrefix(n.Recipient, "+")
+		if len(digits) < 7 || len(digits) > 15 {
+			return validationf("recipient must be a phone number (7-15 digits, optional +)")
+		}
+		for _, r := range digits {
+			if r < '0' || r > '9' {
+				return validationf("recipient must be a phone number (digits only)")
+			}
+		}
+	}
+	if n.MaxAttempts < 0 || n.MaxAttempts > 10 {
+		return validationf("max_attempts must be between 1 and 10")
+	}
+	return nil
+}
+
+func (t *Template) Validate() error {
+	if strings.TrimSpace(t.Name) == "" {
+		return validationf("name is required")
+	}
+	if strings.TrimSpace(t.Body) == "" {
+		return validationf("body is required")
+	}
+	return nil
+}
+
+// Render replaces {{key}} placeholders. Unknown keys are left as-is so a
+// missing variable is visible in the output instead of silently blank.
+func Render(text string, vars map[string]string) string {
+	for k, v := range vars {
+		text = strings.ReplaceAll(text, "{{"+k+"}}", v)
+	}
+	return text
+}

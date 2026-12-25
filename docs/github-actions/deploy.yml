@@ -1,0 +1,21 @@
+# Copy this file to .github/workflows/deploy.yml to activate CD.
+# Triggers a Render deploy hook after CI passes on master.
+# Set the RENDER_DEPLOY_HOOK secret in GitHub repo settings; without it
+# this job skips cleanly.
+name: Deploy
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [master]
+jobs:
+  deploy:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Render deploy
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$HOOK" ]; then echo "RENDER_DEPLOY_HOOK not set, skipping"; exit 0; fi
+          curl -fsS "$HOOK"
