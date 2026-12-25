@@ -130,3 +130,22 @@ func TestShutdownInterruptDoesNotBurnAttempt(t *testing.T) {
 		t.Fatalf("want pending with 0 attempts, got %s with %d", got.Status, len(got.Attempts))
 	}
 }
+
+// Workflow: the poller must not re-queue the same due row every second
+// while workers are busy, but must recover it after the window passes.
+func TestMarkEnqueuedDedupesWithinWindow(t *testing.T) {
+	w, _, _ := setup(t, &fakeSender{}, 5)
+	now := time.Now()
+	if !w.markEnqueued("ntf_1", now) {
+		t.Fatal("first enqueue must pass")
+	}
+	if w.markEnqueued("ntf_1", now.Add(time.Second)) {
+		t.Fatal("duplicate within window must be skipped")
+	}
+	if !w.markEnqueued("ntf_2", now.Add(time.Second)) {
+		t.Fatal("a different id must pass")
+	}
+	if !w.markEnqueued("ntf_1", now.Add(11*time.Second)) {
+		t.Fatal("after the window the row must be recoverable")
+	}
+}

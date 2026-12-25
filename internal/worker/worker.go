@@ -18,12 +18,17 @@ import (
 )
 
 type Worker struct {
-	store   store.Store
-	queue   queue.Queue
-	sender  sender.Sender
-	metrics *metrics.Metrics
-	log     *slog.Logger
-	count   int
+	// recentlyEnqueued stops the 1s poller re-queueing the same due rows
+	// while workers are busy (unbounded duplicate growth on Redis). A lost
+	// queue message is still recovered once the window passes.
+	enqueueMu        sync.Mutex
+	recentlyEnqueued map[string]time.Time
+	store            store.Store
+	queue            queue.Queue
+	sender           sender.Sender
+	metrics          *metrics.Metrics
+	log              *slog.Logger
+	count            int
 	// BackoffBase is small in tests, 30s in production wiring.
 	BackoffBase time.Duration
 	// StaleAfter is how long a notification may stay in processing before
@@ -38,7 +43,8 @@ func New(st store.Store, q queue.Queue, s sender.Sender, m *metrics.Metrics, log
 		count = 1
 	}
 	return &Worker{store: st, queue: q, sender: s, metrics: m, log: log,
-		count: count, BackoffBase: 30 * time.Second, StaleAfter: 2 * time.Minute}
+		count: count, BackoffBase: 30 * time.Second, StaleAfter: 2 * time.Minute,
+		recentlyEnqueued: map[string]time.Time{}}
 }
 
 // Run starts the worker pool plus the due-poller and blocks until ctx ends.
@@ -75,10 +81,29 @@ func (w *Worker) poll(ctx context.Context) {
 				continue
 			}
 			for _, n := range due {
-				_ = w.queue.Enqueue(ctx, n.ID)
+				if w.markEnqueued(n.ID, now) {
+					_ = w.queue.Enqueue(ctx, n.ID)
+				}
 			}
 		}
 	}
+}
+
+// markEnqueued reports whether id should be queued now (not queued in the
+// last 10s) and records it; expired entries are pruned so the map stays small.
+func (w *Worker) markEnqueued(id string, now time.Time) bool {
+	w.enqueueMu.Lock()
+	defer w.enqueueMu.Unlock()
+	for key, at := range w.recentlyEnqueued {
+		if now.Sub(at) >= 10*time.Second {
+			delete(w.recentlyEnqueued, key)
+		}
+	}
+	if _, ok := w.recentlyEnqueued[id]; ok {
+		return false
+	}
+	w.recentlyEnqueued[id] = now
+	return true
 }
 
 func (w *Worker) loop(ctx context.Context) {

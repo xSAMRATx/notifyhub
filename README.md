@@ -33,7 +33,7 @@ dependency surface, everything runnable for free.
   (`DATABASE_URL`) with atomic claim for multi-instance scale-out
 - **Observability** — `/healthz`, `/readyz`, Prometheus `/metrics`,
   structured JSON logs (`log/slog`), request IDs, graceful shutdown
-- **Channels** — webhook (real HTTP), email (real SMTP when configured,
+- **Channels** — webhook (real HTTP), email (real SMTP when configured — STARTTLS, or implicit TLS on port 465,
   otherwise logged), SMS (log/demo channel — real SMS needs a paid provider,
   the sender interface is where one plugs in)
 
