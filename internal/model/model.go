@@ -45,7 +45,10 @@ type Attempt struct {
 }
 
 type Notification struct {
-	ID             string            `json:"id"`
+	ID string `json:"id"`
+	// Owner is the API-key name that created it. Every caller only sees its
+	// own notifications/templates, and idempotency keys are scoped per owner.
+	Owner          string            `json:"-"`
 	Channel        Channel           `json:"channel"`
 	Recipient      string            `json:"recipient"`
 	Subject        string            `json:"subject,omitempty"`
@@ -65,6 +68,7 @@ type Notification struct {
 
 type Template struct {
 	ID        string    `json:"id"`
+	Owner     string    `json:"-"` // API-key name that created it (see Notification.Owner)
 	Name      string    `json:"name"`
 	Subject   string    `json:"subject,omitempty"`
 	Body      string    `json:"body"`
@@ -96,11 +100,25 @@ func (n *Notification) Validate() error {
 	if n.Recipient == "" {
 		return validationf("recipient is required")
 	}
+	if len(n.Recipient) > 2048 {
+		return validationf("recipient is too long (max 2048 chars)")
+	}
+	// A CR/LF in the subject would inject extra SMTP headers (e.g. a hidden
+	// Bcc) when the email sender builds the message.
+	if strings.ContainsAny(n.Subject, "\r\n") {
+		return validationf("subject must not contain line breaks")
+	}
+	if len(n.Subject) > 1000 {
+		return validationf("subject is too long (max 1000 chars)")
+	}
 	if strings.TrimSpace(n.Body) == "" {
 		return validationf("body is required")
 	}
 	if len(n.Body) > 100_000 {
 		return validationf("body is too large (max 100000 chars)")
+	}
+	if len(n.Metadata) > 50 {
+		return validationf("metadata is limited to 50 entries")
 	}
 	switch n.Channel {
 	case ChannelWebhook:
@@ -108,8 +126,13 @@ func (n *Notification) Validate() error {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return validationf("recipient must be an http(s) URL for webhook channel")
 		}
+		if u.User != nil {
+			return validationf("webhook URL must not contain credentials")
+		}
 	case ChannelEmail:
-		if _, err := mail.ParseAddress(n.Recipient); err != nil {
+		addr, err := mail.ParseAddress(n.Recipient)
+		// Bare address only: "Name <a@b>" would break the SMTP envelope.
+		if err != nil || addr.Address != n.Recipient {
 			return validationf("recipient must be a valid email address")
 		}
 	case ChannelSMS:
@@ -133,17 +156,50 @@ func (t *Template) Validate() error {
 	if strings.TrimSpace(t.Name) == "" {
 		return validationf("name is required")
 	}
+	if len(t.Name) > 200 {
+		return validationf("name is too long (max 200 chars)")
+	}
+	if strings.ContainsAny(t.Subject, "\r\n") {
+		return validationf("subject must not contain line breaks")
+	}
+	if len(t.Subject) > 1000 {
+		return validationf("subject is too long (max 1000 chars)")
+	}
 	if strings.TrimSpace(t.Body) == "" {
 		return validationf("body is required")
+	}
+	if len(t.Body) > 100_000 {
+		return validationf("body is too large (max 100000 chars)")
 	}
 	return nil
 }
 
-// Render replaces {{key}} placeholders. Unknown keys are left as-is so a
-// missing variable is visible in the output instead of silently blank.
+// Render replaces {{key}} placeholders (spaces inside the braces are OK).
+// It scans the original text once, so a variable value that itself contains
+// "{{other}}" is inserted literally and never re-substituted. Unknown keys
+// are left as-is so a missing variable is visible instead of silently blank.
 func Render(text string, vars map[string]string) string {
-	for k, v := range vars {
-		text = strings.ReplaceAll(text, "{{"+k+"}}", v)
+	var b strings.Builder
+	for {
+		open := strings.Index(text, "{{")
+		if open < 0 {
+			b.WriteString(text)
+			return b.String()
+		}
+		close := strings.Index(text[open+2:], "}}")
+		if close < 0 {
+			b.WriteString(text)
+			return b.String()
+		}
+		close += open + 2
+		key := strings.TrimSpace(text[open+2 : close])
+		value, ok := vars[key]
+		b.WriteString(text[:open])
+		if ok && key != "" {
+			b.WriteString(value)
+		} else {
+			b.WriteString(text[open : close+2])
+		}
+		text = text[close+2:]
 	}
-	return text
 }

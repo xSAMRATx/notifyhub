@@ -31,16 +31,19 @@ func New(keys map[string]string, jwtSecret string, ttl time.Duration) *Keys {
 
 // CheckAPIKey returns the key's name when the presented key is valid.
 func (k *Keys) CheckAPIKey(presented string) (string, bool) {
-	if presented == "" {
+	if presented == "" || len(presented) > 1024 {
 		return "", false
 	}
 	h := sha256.Sum256([]byte(presented))
+	// Compare against every key without returning early, so timing does not
+	// reveal which (or how many) keys exist.
+	matched := ""
 	for name, want := range k.hashes {
 		if subtle.ConstantTimeCompare(h[:], want[:]) == 1 {
-			return name, true
+			matched = name
 		}
 	}
-	return "", false
+	return matched, matched != ""
 }
 
 type claims struct {
@@ -70,7 +73,12 @@ func (k *Keys) IssueJWT(name string) (string, time.Time, error) {
 // VerifyJWT returns the subject (API-key name) of a valid, unexpired token.
 func (k *Keys) VerifyJWT(token string) (string, error) {
 	parts := strings.Split(token, ".")
-	if len(parts) != 3 || len(k.secret) == 0 {
+	if len(parts) != 3 || len(k.secret) == 0 || len(token) > 8192 {
+		return "", ErrInvalidToken
+	}
+	// Pin the algorithm: never trust a header that asks for anything else.
+	header, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil || string(header) != `{"alg":"HS256","typ":"JWT"}` {
 		return "", ErrInvalidToken
 	}
 	signing := parts[0] + "." + parts[1]
@@ -88,6 +96,11 @@ func (k *Keys) VerifyJWT(token string) (string, error) {
 	}
 	if time.Now().Unix() >= c.ExpiresAt {
 		return "", fmt.Errorf("%w: expired", ErrInvalidToken)
+	}
+	// The subject must still be a configured API key, so removing/rotating a
+	// key revokes its outstanding JWTs instead of letting them live to expiry.
+	if _, ok := k.hashes[c.Subject]; !ok {
+		return "", ErrInvalidToken
 	}
 	return c.Subject, nil
 }

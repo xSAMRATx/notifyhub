@@ -24,10 +24,12 @@ func New(perMinute int) *Limiter {
 	return &Limiter{buckets: map[string]*bucket{}, limit: float64(perMinute), now: time.Now}
 }
 
-// Allow consumes one token for key, reporting whether the request may pass.
-func (l *Limiter) Allow(key string) bool {
+// Allow consumes one token for key, reporting whether the request may
+// pass. When it may not, the second value is how long until one token is
+// available again (for the Retry-After header).
+func (l *Limiter) Allow(key string) (bool, time.Duration) {
 	if l.limit <= 0 {
-		return true
+		return true, 0
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -37,14 +39,17 @@ func (l *Limiter) Allow(key string) bool {
 		b = &bucket{tokens: l.limit, last: now}
 		l.buckets[key] = b
 	}
-	b.tokens += now.Sub(b.last).Minutes() * l.limit
+	if elapsed := now.Sub(b.last); elapsed > 0 {
+		b.tokens += elapsed.Minutes() * l.limit
+	}
 	if b.tokens > l.limit {
 		b.tokens = l.limit
 	}
 	b.last = now
 	if b.tokens < 1 {
-		return false
+		wait := time.Duration((1 - b.tokens) / l.limit * float64(time.Minute))
+		return false, wait
 	}
 	b.tokens--
-	return true
+	return true, 0
 }

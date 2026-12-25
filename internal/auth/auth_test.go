@@ -42,3 +42,25 @@ func TestAPIKeyAndJWT(t *testing.T) {
 		t.Fatalf("expired JWT: got %v", err)
 	}
 }
+
+// Removing an API key must revoke its JWTs, and a token whose header asks
+// for a different algorithm must never verify.
+func TestJWTRevokedAndAlgPinned(t *testing.T) {
+	k := New(map[string]string{"app": "key"}, "jwt-secret", time.Hour)
+	token, _, err := k.IssueJWT("app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked := New(map[string]string{"other": "key2"}, "jwt-secret", time.Hour)
+	if _, err := revoked.VerifyJWT(token); err == nil {
+		t.Fatal("JWT for a removed API key must not verify")
+	}
+
+	header := b64([]byte(`{"alg":"none","typ":"JWT"}`))
+	payload := b64([]byte(`{"sub":"app","iat":1,"exp":9999999999}`))
+	signing := header + "." + payload
+	forged := signing + "." + b64(k.sign(signing))
+	if _, err := k.VerifyJWT(forged); err == nil {
+		t.Fatal("non-HS256 header must not verify even with a valid HMAC")
+	}
+}
