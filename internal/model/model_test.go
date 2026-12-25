@@ -40,3 +40,31 @@ func TestRender(t *testing.T) {
 		t.Fatalf("got %q want %q", got, want)
 	}
 }
+
+// A variable value containing {{...}} must be inserted literally, never
+// re-substituted with another variable (template injection), and the
+// result must not depend on map iteration order.
+func TestRenderNoResubstitution(t *testing.T) {
+	got := Render("Hi {{ name }}, code {{code}}", map[string]string{
+		"name": "{{code}}", "code": "SECRET",
+	})
+	if got != "Hi {{code}}, code SECRET" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestValidateSecurityCases(t *testing.T) {
+	cases := []Notification{
+		// SMTP header injection through the subject.
+		{Channel: ChannelEmail, Recipient: "a@example.com", Subject: "Hi\r\nBcc: victim@example.com", Body: "x"},
+		// Display-name form breaks the SMTP envelope; bare address only.
+		{Channel: ChannelEmail, Recipient: "Bob <a@example.com>", Body: "x"},
+		// Credentials embedded in a webhook URL.
+		{Channel: ChannelWebhook, Recipient: "https://user:pass@example.com/hook", Body: "x"},
+	}
+	for i, n := range cases {
+		if err := n.Validate(); err == nil {
+			t.Fatalf("case %d: want validation error", i)
+		}
+	}
+}

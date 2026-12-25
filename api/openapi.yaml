@@ -29,7 +29,9 @@ paths:
       responses: { '200': { description: Metrics in Prometheus text format } }
   /api/v1/auth/token:
     post:
-      summary: Exchange an API key for a short-lived JWT
+      summary: Exchange an API key for a short-lived JWT (API key only; a JWT cannot mint another JWT)
+      security:
+        - ApiKey: []
       responses:
         '200': { description: Token issued }
         '401': { description: Invalid API key }
@@ -41,7 +43,7 @@ paths:
         - name: Idempotency-Key
           in: header
           required: false
-          description: Re-sending with the same key returns the original notification instead of sending twice.
+          description: Re-sending with the same key returns the original notification instead of sending twice. Scoped per caller; max 255 chars.
           schema: { type: string }
       requestBody:
         required: true
@@ -57,6 +59,7 @@ paths:
       responses:
         '202': { description: Queued }
         '200': { description: Duplicate idempotency key — original returned }
+        '400': { description: Invalid JSON or Idempotency-Key too long }
         '401': { description: Unauthorized }
         '422': { description: Validation error }
         '429': { description: Rate limit exceeded }
@@ -126,6 +129,6 @@ components:
         variables: { type: object, additionalProperties: { type: string } }
         priority: { type: integer, default: 0 }
         max_attempts: { type: integer, default: 5, minimum: 1, maximum: 10 }
-        scheduled_at: { type: string, format: date-time }
+        scheduled_at: { type: string, format: date-time, description: Future time to send at; a past time sends immediately }
         webhook_secret: { type: string, description: Signs webhook payloads (X-NotifyHub-Signature) }
         metadata: { type: object, additionalProperties: { type: string } }

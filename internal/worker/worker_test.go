@@ -50,7 +50,7 @@ func setup(t *testing.T, s *fakeSender, maxAttempts int) (*Worker, store.Store, 
 func TestDeliverSuccess(t *testing.T) {
 	w, st, id := setup(t, &fakeSender{}, 5)
 	w.Process(context.Background(), id)
-	n, _ := st.GetNotification(context.Background(), id)
+	n, _ := st.GetNotification(context.Background(), id, "")
 	if n.Status != model.StatusDelivered || len(n.Attempts) != 1 || n.DeliveredAt == nil {
 		t.Fatalf("got %+v", n)
 	}
@@ -64,15 +64,15 @@ func TestRetryThenDeadLetter(t *testing.T) {
 	ctx := context.Background()
 
 	w.Process(ctx, id)
-	n, _ := st.GetNotification(ctx, id)
+	n, _ := st.GetNotification(ctx, id, "")
 	if n.Status != model.StatusPending || len(n.Attempts) != 1 {
 		t.Fatalf("after 1st failure: %+v", n)
 	}
 	// Make it due again and process the final attempt.
 	n.NextAttemptAt = time.Now().Add(-time.Second)
-	_ = st.Save(ctx, n)
+	_ = st.Save(ctx, n, model.StatusPending)
 	w.Process(ctx, id)
-	n, _ = st.GetNotification(ctx, id)
+	n, _ = st.GetNotification(ctx, id, "")
 	if n.Status != model.StatusFailed || len(n.Attempts) != 2 {
 		t.Fatalf("after final failure: %+v", n)
 	}
@@ -86,16 +86,47 @@ func TestScheduledNotSentEarly(t *testing.T) {
 	s := &fakeSender{}
 	w, st, id := setup(t, s, 5)
 	ctx := context.Background()
-	n, _ := st.GetNotification(ctx, id)
+	n, _ := st.GetNotification(ctx, id, "")
 	n.NextAttemptAt = time.Now().Add(time.Hour)
-	_ = st.Save(ctx, n)
+	_ = st.Save(ctx, n, model.StatusPending)
 
 	w.Process(ctx, id)
 	if s.calls != 0 {
 		t.Fatal("sent before scheduled time")
 	}
-	n, _ = st.GetNotification(ctx, id)
+	n, _ = st.GetNotification(ctx, id, "")
 	if n.Status != model.StatusPending {
 		t.Fatalf("want pending, got %s", n.Status)
+	}
+}
+
+type ctxSender struct{}
+
+func (ctxSender) Send(ctx context.Context, _ *model.Notification) error {
+	return ctx.Err()
+}
+
+// Workflow: shutdown interrupting a send is not a delivery failure — the
+// notification goes back to pending with no attempt burned.
+func TestShutdownInterruptDoesNotBurnAttempt(t *testing.T) {
+	st, _ := store.NewMemory("")
+	now := time.Now()
+	n := &model.Notification{
+		ID: "ntf_1", Channel: model.ChannelEmail, Recipient: "a@example.com",
+		Body: "hi", Status: model.StatusPending, Attempts: []model.Attempt{},
+		MaxAttempts: 5, NextAttemptAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	if _, err := st.CreateNotification(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	w := New(st, queue.NewMemory(10), ctxSender{}, metrics.New(),
+		slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w.Process(ctx, n.ID)
+
+	got, _ := st.GetNotification(context.Background(), n.ID, "")
+	if got.Status != model.StatusPending || len(got.Attempts) != 0 {
+		t.Fatalf("want pending with 0 attempts, got %s with %d", got.Status, len(got.Attempts))
 	}
 }

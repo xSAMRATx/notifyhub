@@ -26,6 +26,11 @@ type Worker struct {
 	count   int
 	// BackoffBase is small in tests, 30s in production wiring.
 	BackoffBase time.Duration
+	// StaleAfter is how long a notification may stay in processing before
+	// the poller assumes its worker crashed and makes it pending again.
+	// Main wires it above the longest possible send (webhook timeout /
+	// SMTP deadline), so a live send is never reaped.
+	StaleAfter time.Duration
 }
 
 func New(st store.Store, q queue.Queue, s sender.Sender, m *metrics.Metrics, log *slog.Logger, count int) *Worker {
@@ -33,7 +38,7 @@ func New(st store.Store, q queue.Queue, s sender.Sender, m *metrics.Metrics, log
 		count = 1
 	}
 	return &Worker{store: st, queue: q, sender: s, metrics: m, log: log,
-		count: count, BackoffBase: 30 * time.Second}
+		count: count, BackoffBase: 30 * time.Second, StaleAfter: 2 * time.Minute}
 }
 
 // Run starts the worker pool plus the due-poller and blocks until ctx ends.
@@ -64,6 +69,7 @@ func (w *Worker) poll(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
+			_ = w.store.RecoverStale(ctx, now.Add(-w.StaleAfter))
 			due, err := w.store.DuePending(ctx, now, 100)
 			if err != nil {
 				continue
@@ -102,11 +108,20 @@ func (w *Worker) Process(ctx context.Context, id string) {
 	if n.NextAttemptAt.After(time.Now()) {
 		// Scheduled for later: put it back; the poller will re-enqueue.
 		n.Status = model.StatusPending
-		_ = w.store.Save(ctx, n)
+		_ = w.store.Save(context.WithoutCancel(ctx), n, model.StatusProcessing)
 		return
 	}
 	start := time.Now()
 	sendErr := w.sender.Send(ctx, n)
+	if sendErr != nil && ctx.Err() != nil {
+		// Shutdown interrupted the send: that is not a delivery failure, so
+		// don't burn an attempt. Back to pending for the next start. (If the
+		// receiver actually got it, delivery is at-least-once by design.)
+		n.Status = model.StatusPending
+		n.NextAttemptAt = time.Now()
+		_ = w.store.Save(context.WithoutCancel(ctx), n, model.StatusProcessing)
+		return
+	}
 	attempt := model.Attempt{
 		Number:    len(n.Attempts) + 1,
 		At:        start,
@@ -123,25 +138,29 @@ func (w *Worker) Process(ctx context.Context, id string) {
 		now := time.Now()
 		n.Status = model.StatusDelivered
 		n.DeliveredAt = &now
-		w.metrics.Inc("notifyhub_delivered_total")
+		w.metrics.Inc(metrics.DeliveredTotal)
 		w.log.Info("delivered", "id", n.ID, "channel", n.Channel, "attempt", attempt.Number)
 	case len(n.Attempts) >= n.MaxAttempts:
 		n.Status = model.StatusFailed
-		w.metrics.Inc("notifyhub_failed_total")
+		w.metrics.Inc(metrics.FailedTotal)
 		w.log.Warn("dead-letter", "id", n.ID, "error", sendErr)
 	default:
 		n.Status = model.StatusPending
 		n.NextAttemptAt = time.Now().Add(w.backoff(len(n.Attempts)))
-		w.metrics.Inc("notifyhub_retries_total")
+		w.metrics.Inc(metrics.RetriesTotal)
 		w.log.Warn("retry scheduled", "id", n.ID, "attempt", attempt.Number, "error", sendErr)
 	}
-	if err := w.store.Save(ctx, n); err != nil {
+	// WithoutCancel: the outcome must be recorded even during shutdown.
+	if err := w.store.Save(context.WithoutCancel(ctx), n, model.StatusProcessing); err != nil {
 		w.log.Error("save after delivery failed", "id", n.ID, "error", err)
 	}
 }
 
 // backoff: base, 2x, 4x, ... capped at 30 minutes.
 func (w *Worker) backoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
 	d := w.BackoffBase << (attempt - 1)
 	if d > 30*time.Minute || d <= 0 {
 		return 30 * time.Minute

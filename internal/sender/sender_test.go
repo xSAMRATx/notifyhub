@@ -29,7 +29,7 @@ func TestWebhookSigned(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	s := New(config.Config{WebhookTimeout: 5 * time.Second},
+	s := New(config.Config{WebhookTimeout: 5 * time.Second, WebhookAllowPrivate: true},
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	n := &model.Notification{ID: "ntf_1", Channel: model.ChannelWebhook,
 		Recipient: srv.URL, Body: "order paid", WebhookSecret: "whsec_test",
@@ -50,10 +50,57 @@ func TestWebhookFailureIsError(t *testing.T) {
 		w.WriteHeader(500)
 	}))
 	defer srv.Close()
-	s := New(config.Config{WebhookTimeout: 5 * time.Second},
+	s := New(config.Config{WebhookTimeout: 5 * time.Second, WebhookAllowPrivate: true},
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	n := &model.Notification{ID: "ntf_2", Channel: model.ChannelWebhook, Recipient: srv.URL, Body: "x"}
 	if err := s.Send(context.Background(), n); err == nil {
 		t.Fatal("500 response must be an error so the worker retries")
+	}
+}
+
+// Workflow: by default a webhook must not reach loopback/private
+// addresses (SSRF), even though the URL itself is well-formed.
+func TestWebhookPrivateAddressBlocked(t *testing.T) {
+	called := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called = true
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	s := New(config.Config{WebhookTimeout: 5 * time.Second},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	n := &model.Notification{ID: "ntf_ssrf", Channel: model.ChannelWebhook,
+		Recipient: srv.URL, Body: "x"}
+	if err := s.Send(context.Background(), n); err == nil {
+		t.Fatal("loopback webhook must be blocked by default")
+	}
+	if called {
+		t.Fatal("blocked webhook must never reach the receiver")
+	}
+}
+
+// Workflow: a 3xx from a webhook receiver is a delivery failure, not a
+// hop to follow (a redirect could bounce to an internal address).
+func TestWebhookRedirectNotFollowed(t *testing.T) {
+	targetCalled := false
+	mux := http.NewServeMux()
+	mux.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/target", http.StatusFound)
+	})
+	mux.HandleFunc("/target", func(w http.ResponseWriter, _ *http.Request) {
+		targetCalled = true
+		w.WriteHeader(200)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	s := New(config.Config{WebhookTimeout: 5 * time.Second, WebhookAllowPrivate: true},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	n := &model.Notification{ID: "ntf_redir", Channel: model.ChannelWebhook,
+		Recipient: srv.URL + "/start", Body: "x"}
+	if err := s.Send(context.Background(), n); err == nil {
+		t.Fatal("302 response must be an error so the worker retries")
+	}
+	if targetCalled {
+		t.Fatal("redirect target must not be called")
 	}
 }

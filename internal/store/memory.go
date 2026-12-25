@@ -13,20 +13,24 @@ import (
 )
 
 // Memory is the default store. With a file path it snapshots to JSON after
-// every change (write temp file + rename, so a crash can't corrupt it) —
-// perfect for a single-instance free demo; use Postgres to scale out.
+// every change (write temp file + fsync + rename, so a crash can't corrupt
+// it) — perfect for a single-instance free demo; use Postgres to scale out.
+// A failed snapshot is returned as an error and the change is rolled back,
+// so the API never reports success for data that would vanish on restart.
 type Memory struct {
 	mu            sync.Mutex
 	path          string
 	notifications map[string]*model.Notification
-	byIdempotency map[string]string
+	byIdempotency map[string]string // owner + "\x00" + key -> notification ID
 	templates     map[string]*model.Template
 }
 
 type snapshot struct {
 	Notifications []*model.Notification `json:"notifications"`
 	Templates     []*model.Template     `json:"templates"`
-	// Webhook secrets are excluded from API JSON but must survive restarts.
+	// Owner and webhook secret are excluded from API JSON (json:"-") but
+	// must survive restarts, so they are stored alongside, keyed by ID.
+	Owners  map[string]string `json:"owners,omitempty"`
 	Secrets map[string]string `json:"secrets,omitempty"`
 }
 
@@ -52,48 +56,68 @@ func NewMemory(path string) (*Memory, error) {
 		return nil, err
 	}
 	for _, n := range s.Notifications {
+		n.Owner = s.Owners[n.ID]
 		n.WebhookSecret = s.Secrets[n.ID]
 		// A crash mid-delivery leaves "processing" rows; make them retryable.
+		// This store is single-instance, so no other worker can own them.
 		if n.Status == model.StatusProcessing {
 			n.Status = model.StatusPending
 		}
 		m.notifications[n.ID] = n
 		if n.IdempotencyKey != "" {
-			m.byIdempotency[n.IdempotencyKey] = n.ID
+			m.byIdempotency[idempotencyIndex(n.Owner, n.IdempotencyKey)] = n.ID
 		}
 	}
 	for _, t := range s.Templates {
+		t.Owner = s.Owners[t.ID]
 		m.templates[t.ID] = t
 	}
 	return m, nil
 }
 
+func idempotencyIndex(owner, key string) string { return owner + "\x00" + key }
+
 // persistLocked snapshots state; caller must hold m.mu.
-func (m *Memory) persistLocked() {
+func (m *Memory) persistLocked() error {
 	if m.path == "" {
-		return
+		return nil
 	}
-	s := snapshot{Secrets: map[string]string{}}
+	s := snapshot{Owners: map[string]string{}, Secrets: map[string]string{}}
 	for _, n := range m.notifications {
 		s.Notifications = append(s.Notifications, n)
+		s.Owners[n.ID] = n.Owner
 		if n.WebhookSecret != "" {
 			s.Secrets[n.ID] = n.WebhookSecret
 		}
 	}
 	for _, t := range m.templates {
 		s.Templates = append(s.Templates, t)
+		s.Owners[t.ID] = t.Owner
 	}
 	raw, err := json.Marshal(s)
 	if err != nil {
-		return
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(m.path), 0o755); err != nil {
-		return
+		return err
 	}
 	tmp := m.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
-		_ = os.Rename(tmp, m.path)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
 	}
+	if _, err := f.Write(raw); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, m.path)
 }
 
 func clone(n *model.Notification) *model.Notification {
@@ -105,6 +129,10 @@ func clone(n *model.Notification) *model.Notification {
 			c.Metadata[k] = v
 		}
 	}
+	if n.DeliveredAt != nil {
+		delivered := *n.DeliveredAt
+		c.DeliveredAt = &delivered
+	}
 	return &c
 }
 
@@ -112,23 +140,27 @@ func (m *Memory) CreateNotification(_ context.Context, n *model.Notification) (*
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if n.IdempotencyKey != "" {
-		if id, ok := m.byIdempotency[n.IdempotencyKey]; ok {
+		if id, ok := m.byIdempotency[idempotencyIndex(n.Owner, n.IdempotencyKey)]; ok {
 			return clone(m.notifications[id]), ErrDuplicate
 		}
 	}
 	m.notifications[n.ID] = clone(n)
 	if n.IdempotencyKey != "" {
-		m.byIdempotency[n.IdempotencyKey] = n.ID
+		m.byIdempotency[idempotencyIndex(n.Owner, n.IdempotencyKey)] = n.ID
 	}
-	m.persistLocked()
+	if err := m.persistLocked(); err != nil {
+		delete(m.notifications, n.ID)
+		delete(m.byIdempotency, idempotencyIndex(n.Owner, n.IdempotencyKey))
+		return nil, err
+	}
 	return clone(n), nil
 }
 
-func (m *Memory) GetNotification(_ context.Context, id string) (*model.Notification, error) {
+func (m *Memory) GetNotification(_ context.Context, id, owner string) (*model.Notification, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n, ok := m.notifications[id]
-	if !ok {
+	if !ok || n.Owner != owner {
 		return nil, ErrNotFound
 	}
 	return clone(n), nil
@@ -139,6 +171,9 @@ func (m *Memory) ListNotifications(_ context.Context, f Filter) ([]*model.Notifi
 	defer m.mu.Unlock()
 	var all []*model.Notification
 	for _, n := range m.notifications {
+		if n.Owner != f.Owner {
+			continue
+		}
 		if f.Status != "" && n.Status != f.Status {
 			continue
 		}
@@ -147,8 +182,16 @@ func (m *Memory) ListNotifications(_ context.Context, f Filter) ([]*model.Notifi
 		}
 		all = append(all, n)
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].CreatedAt.After(all[j].CreatedAt) })
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].CreatedAt.Equal(all[j].CreatedAt) {
+			return all[i].CreatedAt.After(all[j].CreatedAt)
+		}
+		return all[i].ID > all[j].ID
+	})
 	total := len(all)
+	if f.Offset < 0 {
+		f.Offset = 0
+	}
 	if f.Offset > total {
 		return nil, total, nil
 	}
@@ -167,27 +210,35 @@ func (m *Memory) Claim(_ context.Context, id string) (*model.Notification, error
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n, ok := m.notifications[id]
-	if !ok {
-		return nil, ErrNotFound
+	if !ok || n.Status != model.StatusPending {
+		return nil, ErrNotFound // another worker already claimed it, or gone
 	}
-	if n.Status != model.StatusPending {
-		return nil, ErrNotFound // another worker already claimed it
-	}
+	previous := clone(n)
 	n.Status = model.StatusProcessing
 	n.UpdatedAt = time.Now()
-	m.persistLocked()
+	if err := m.persistLocked(); err != nil {
+		m.notifications[id] = previous
+		return nil, err
+	}
 	return clone(n), nil
 }
 
-func (m *Memory) Save(_ context.Context, n *model.Notification) error {
+func (m *Memory) Save(_ context.Context, n *model.Notification, expected model.Status) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.notifications[n.ID]; !ok {
+	current, ok := m.notifications[n.ID]
+	if !ok {
 		return ErrNotFound
+	}
+	if current.Status != expected {
+		return ErrConflict
 	}
 	n.UpdatedAt = time.Now()
 	m.notifications[n.ID] = clone(n)
-	m.persistLocked()
+	if err := m.persistLocked(); err != nil {
+		m.notifications[n.ID] = current
+		return err
+	}
 	return nil
 }
 
@@ -216,31 +267,55 @@ func (m *Memory) DuePending(_ context.Context, now time.Time, limit int) ([]*mod
 	return out, nil
 }
 
+func (m *Memory) RecoverStale(_ context.Context, cutoff time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	changed := false
+	for _, n := range m.notifications {
+		if n.Status == model.StatusProcessing && n.UpdatedAt.Before(cutoff) {
+			n.Status = model.StatusPending
+			n.NextAttemptAt = time.Now()
+			n.UpdatedAt = time.Now()
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return m.persistLocked()
+}
+
 func (m *Memory) CreateTemplate(_ context.Context, t *model.Template) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c := *t
 	m.templates[t.ID] = &c
-	m.persistLocked()
+	if err := m.persistLocked(); err != nil {
+		delete(m.templates, t.ID)
+		return err
+	}
 	return nil
 }
 
-func (m *Memory) GetTemplate(_ context.Context, id string) (*model.Template, error) {
+func (m *Memory) GetTemplate(_ context.Context, id, owner string) (*model.Template, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	t, ok := m.templates[id]
-	if !ok {
+	if !ok || t.Owner != owner {
 		return nil, ErrNotFound
 	}
 	c := *t
 	return &c, nil
 }
 
-func (m *Memory) ListTemplates(_ context.Context) ([]*model.Template, error) {
+func (m *Memory) ListTemplates(_ context.Context, owner string) ([]*model.Template, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]*model.Template, 0, len(m.templates))
 	for _, t := range m.templates {
+		if t.Owner != owner {
+			continue
+		}
 		c := *t
 		out = append(out, &c)
 	}
@@ -248,22 +323,29 @@ func (m *Memory) ListTemplates(_ context.Context) ([]*model.Template, error) {
 	return out, nil
 }
 
-func (m *Memory) DeleteTemplate(_ context.Context, id string) error {
+func (m *Memory) DeleteTemplate(_ context.Context, id, owner string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.templates[id]; !ok {
+	t, ok := m.templates[id]
+	if !ok || t.Owner != owner {
 		return ErrNotFound
 	}
 	delete(m.templates, id)
-	m.persistLocked()
+	if err := m.persistLocked(); err != nil {
+		m.templates[id] = t
+		return err
+	}
 	return nil
 }
 
-func (m *Memory) Stats(_ context.Context) (Stats, error) {
+func (m *Memory) Stats(_ context.Context, owner string) (Stats, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := Stats{ByStatus: map[string]int{}, ByChannel: map[string]int{}}
 	for _, n := range m.notifications {
+		if owner != "" && n.Owner != owner {
+			continue
+		}
 		s.Total++
 		s.ByStatus[string(n.Status)]++
 		s.ByChannel[string(n.Channel)]++

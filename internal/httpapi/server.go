@@ -6,8 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -37,7 +37,10 @@ func New(st store.Store, q queue.Queue, keys *auth.Keys, limiter *ratelimit.Limi
 
 type ctxKey string
 
-const callerKey ctxKey = "caller"
+const (
+	callerKey    ctxKey = "caller"
+	requestIDKey ctxKey = "request_id"
+)
 
 // Handler builds the route table (Go 1.22+ method patterns, no router dep).
 func (s *Server) Handler() http.Handler {
@@ -74,17 +77,18 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 			}
 		}
 		if !ok {
-			s.metrics.Inc("notifyhub_auth_failures_total")
+			s.metrics.Inc(metrics.AuthFailures)
 			writeError(w, http.StatusUnauthorized, "valid X-API-Key or Bearer token required")
 			return
 		}
-		if !s.limiter.Allow(caller) {
-			s.metrics.Inc("notifyhub_rate_limited_total")
-			w.Header().Set("Retry-After", "60")
+		if allowed, retryAfter := s.limiter.Allow(caller); !allowed {
+			s.metrics.Inc(metrics.RateLimited)
+			seconds := int(retryAfter.Seconds()) + 1
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
 			writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
 			return
 		}
-		s.metrics.Inc("notifyhub_requests_total")
+		s.metrics.Inc(metrics.RequestsTotal)
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerKey, caller)))
 	})
 }
@@ -92,12 +96,36 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 func (s *Server) withRequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Request-ID")
-		if id == "" {
+		if !validRequestID(id) {
 			id = model.NewID("req")
 		}
 		w.Header().Set("X-Request-ID", id)
-		next.ServeHTTP(w, r)
+		// API responses carry recipients/bodies: never cache them, never
+		// sniff them as another content type, never frame them.
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey, id)))
 	})
+}
+
+// A caller-supplied request ID is echoed back, so only accept short,
+// printable values; anything else is replaced with a generated one.
+func validRequestID(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for _, r := range id {
+		if r < 0x21 || r > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func callerOf(r *http.Request) string {
+	caller, _ := r.Context().Value(callerKey).(string)
+	return caller
 }
 
 func (s *Server) index(w http.ResponseWriter, _ *http.Request) {
@@ -116,12 +144,16 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "store unavailable")
 		return
 	}
+	if err := s.queue.Ping(r.Context()); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "queue unavailable")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
 func (s *Server) metricsHandler(w http.ResponseWriter, r *http.Request) {
 	gauges := map[string]float64{}
-	if stats, err := s.store.Stats(r.Context()); err == nil {
+	if stats, err := s.store.Stats(r.Context(), ""); err == nil {
 		gauges["notifyhub_notifications_pending"] = float64(stats.ByStatus[string(model.StatusPending)])
 		gauges["notifyhub_notifications_total"] = float64(stats.Total)
 	}
@@ -135,7 +167,13 @@ func (s *Server) openAPI(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) issueToken(w http.ResponseWriter, r *http.Request) {
-	caller, _ := r.Context().Value(callerKey).(string)
+	// API key only: exchanging a JWT for a fresh JWT would let a token
+	// renew itself forever and never really expire.
+	caller, ok := s.keys.CheckAPIKey(r.Header.Get("X-API-Key"))
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "X-API-Key required to issue a token")
+		return
+	}
 	token, exp, err := s.keys.IssueJWT(caller)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
@@ -168,7 +206,7 @@ func (s *Server) createNotification(w http.ResponseWriter, r *http.Request) {
 	}
 	subject, body := req.Subject, req.Body
 	if req.TemplateID != "" {
-		tpl, err := s.store.GetTemplate(r.Context(), req.TemplateID)
+		tpl, err := s.store.GetTemplate(r.Context(), req.TemplateID, callerOf(r))
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "template_id not found")
 			return
@@ -180,9 +218,14 @@ func (s *Server) createNotification(w http.ResponseWriter, r *http.Request) {
 			body = tpl.Body
 		}
 	}
+	if len(r.Header.Get("Idempotency-Key")) > 255 {
+		writeError(w, http.StatusBadRequest, "Idempotency-Key is too long (max 255 chars)")
+		return
+	}
 	now := time.Now()
 	n := &model.Notification{
 		ID:             model.NewID("ntf"),
+		Owner:          callerOf(r),
 		Channel:        req.Channel,
 		Recipient:      req.Recipient,
 		Subject:        model.Render(subject, req.Variables),
@@ -219,7 +262,7 @@ func (s *Server) createNotification(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not create notification")
 		return
 	}
-	s.metrics.Inc("notifyhub_created_total")
+	s.metrics.Inc(metrics.CreatedTotal)
 	_ = s.queue.Enqueue(r.Context(), created.ID)
 	writeJSON(w, http.StatusAccepted, created)
 }
@@ -229,6 +272,7 @@ func (s *Server) listNotifications(w http.ResponseWriter, r *http.Request) {
 	limit := clamp(atoi(q.Get("limit"), 20), 1, 100)
 	offset := clamp(atoi(q.Get("offset"), 0), 0, 1_000_000)
 	items, total, err := s.store.ListNotifications(r.Context(), store.Filter{
+		Owner:   callerOf(r),
 		Status:  model.Status(q.Get("status")),
 		Channel: model.Channel(q.Get("channel")),
 		Limit:   limit,
@@ -247,7 +291,7 @@ func (s *Server) listNotifications(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getNotification(w http.ResponseWriter, r *http.Request) {
-	n, err := s.store.GetNotification(r.Context(), r.PathValue("id"))
+	n, err := s.store.GetNotification(r.Context(), r.PathValue("id"), callerOf(r))
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "notification not found")
 		return
@@ -260,7 +304,7 @@ func (s *Server) getNotification(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) retryNotification(w http.ResponseWriter, r *http.Request) {
-	n, err := s.store.GetNotification(r.Context(), r.PathValue("id"))
+	n, err := s.store.GetNotification(r.Context(), r.PathValue("id"), callerOf(r))
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "notification not found")
 		return
@@ -273,10 +317,15 @@ func (s *Server) retryNotification(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "only failed or cancelled notifications can be retried")
 		return
 	}
+	expected := n.Status
 	n.Status = model.StatusPending
 	n.Attempts = []model.Attempt{}
 	n.NextAttemptAt = time.Now()
-	if err := s.store.Save(r.Context(), n); err != nil {
+	if err := s.store.Save(r.Context(), n, expected); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "notification changed state, reload and try again")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "could not retry notification")
 		return
 	}
@@ -285,7 +334,7 @@ func (s *Server) retryNotification(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) cancelNotification(w http.ResponseWriter, r *http.Request) {
-	n, err := s.store.GetNotification(r.Context(), r.PathValue("id"))
+	n, err := s.store.GetNotification(r.Context(), r.PathValue("id"), callerOf(r))
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "notification not found")
 		return
@@ -299,7 +348,11 @@ func (s *Server) cancelNotification(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n.Status = model.StatusCancelled
-	if err := s.store.Save(r.Context(), n); err != nil {
+	if err := s.store.Save(r.Context(), n, model.StatusPending); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "notification is already being delivered")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "could not cancel notification")
 		return
 	}
@@ -317,7 +370,7 @@ func (s *Server) createTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	t := &model.Template{ID: model.NewID("tpl"), Name: req.Name,
+	t := &model.Template{ID: model.NewID("tpl"), Owner: callerOf(r), Name: req.Name,
 		Subject: req.Subject, Body: req.Body, CreatedAt: now, UpdatedAt: now}
 	if err := t.Validate(); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, strings.TrimPrefix(err.Error(), "validation error: "))
@@ -331,7 +384,7 @@ func (s *Server) createTemplate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listTemplates(w http.ResponseWriter, r *http.Request) {
-	items, err := s.store.ListTemplates(r.Context())
+	items, err := s.store.ListTemplates(r.Context(), callerOf(r))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not list templates")
 		return
@@ -343,7 +396,7 @@ func (s *Server) listTemplates(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteTemplate(w http.ResponseWriter, r *http.Request) {
-	err := s.store.DeleteTemplate(r.Context(), r.PathValue("id"))
+	err := s.store.DeleteTemplate(r.Context(), r.PathValue("id"), callerOf(r))
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "template not found")
 		return
@@ -356,7 +409,7 @@ func (s *Server) deleteTemplate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
-	stats, err := s.store.Stats(r.Context())
+	stats, err := s.store.Stats(r.Context(), callerOf(r))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not load stats")
 		return
@@ -369,7 +422,14 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 func decodeJSON(r *http.Request, v any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
-	return dec.Decode(v)
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	// Reject trailing data after the first JSON value ("{} garbage").
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("trailing data after JSON body")
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -397,16 +457,4 @@ func clamp(n, lo, hi int) int {
 		return hi
 	}
 	return n
-}
-
-// ClientIP is kept for future per-IP limits/logging behind proxies.
-func ClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		return strings.TrimSpace(strings.Split(xff, ",")[0])
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }

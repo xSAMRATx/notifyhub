@@ -9,8 +9,10 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,6 +20,7 @@ import (
 	"net/http"
 	"net/smtp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/xSAMRATx/notifyhub/internal/config"
@@ -35,11 +38,79 @@ type Multi struct {
 }
 
 func New(cfg config.Config, log *slog.Logger) *Multi {
-	return &Multi{
-		cfg:    cfg,
-		client: &http.Client{Timeout: cfg.WebhookTimeout},
-		log:    log,
+	timeout := cfg.WebhookTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if !cfg.WebhookAllowPrivate {
+		// SSRF guard: resolve the host ourselves, refuse non-public
+		// addresses, and dial the validated IP directly so a DNS answer
+		// cannot change between check and connect (rebinding). No proxy:
+		// a proxy would resolve the target out of our sight.
+		transport.Proxy = nil
+		transport.DialContext = dialPublicOnly
+	}
+	return &Multi{
+		cfg: cfg,
+		client: &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+			// A redirect could bounce a public URL to an internal one,
+			// and webhook receivers should answer directly: 3xx is a
+			// delivery failure the worker retries, not a hop to follow.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		log: log,
+	}
+}
+
+var errPrivateAddress = errors.New("webhook host resolves to a non-public address (set WEBHOOK_ALLOW_PRIVATE=true for local receivers)")
+
+func isPublicIP(ip net.IP) bool {
+	return ip != nil && !ip.IsLoopback() && !ip.IsPrivate() &&
+		!ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() &&
+		!ip.IsMulticast() && !ip.IsUnspecified()
+}
+
+// dialPublicOnly is a net.Dialer-compatible DialContext that only connects
+// to public IP addresses.
+func dialPublicOnly(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range addrs {
+			ips = append(ips, a.IP)
+		}
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	var lastErr error
+	for _, ip := range ips {
+		if !isPublicIP(ip) {
+			lastErr = errPrivateAddress
+			continue
+		}
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errPrivateAddress
+	}
+	return nil, lastErr
 }
 
 func (s *Multi) Send(ctx context.Context, n *model.Notification) error {
@@ -100,6 +171,11 @@ func (s *Multi) email(n *model.Notification) error {
 		s.log.Info("email (SMTP not configured, logged)", "to", n.Recipient, "subject", n.Subject)
 		return nil
 	}
+	// Defense in depth (model validation already rejects these): a CR/LF
+	// in any header field would inject extra SMTP headers.
+	if strings.ContainsAny(s.cfg.SMTPFrom+n.Recipient+n.Subject, "\r\n") {
+		return errors.New("email header contains line breaks")
+	}
 	addr := net.JoinHostPort(s.cfg.SMTPHost, strconv.Itoa(s.cfg.SMTPPort))
 	msg := []byte("From: " + s.cfg.SMTPFrom + "\r\nTo: " + n.Recipient +
 		"\r\nSubject: " + n.Subject + "\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + n.Body)
@@ -113,13 +189,17 @@ func (s *Multi) email(n *model.Notification) error {
 	if err != nil {
 		return err
 	}
+	// Bound the whole SMTP conversation: a hung server must not hold a
+	// worker goroutine forever.
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 	c, err := smtp.NewClient(conn, s.cfg.SMTPHost)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
 	if ok, _ := c.Extension("STARTTLS"); ok {
-		if err := c.StartTLS(nil); err != nil {
+		tlsConfig := &tls.Config{ServerName: s.cfg.SMTPHost, MinVersion: tls.VersionTLS12}
+		if err := c.StartTLS(tlsConfig); err != nil {
 			return err
 		}
 	}
